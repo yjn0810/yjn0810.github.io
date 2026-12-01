@@ -1,0 +1,234 @@
+---
+title: "Employee Attrition Analysis and Prediction"
+subtitle: "MSDS 6306 | Case Study 1 | Frito Lay"
+author: "Yongjoon Cho"
+date: "2026-10-25"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: hide
+    code_download: true
+    self_contained: true
+    theme: cosmo
+---
+
+This portfolio edition consolidates the original supplied methodology into shared functions. The original CSV files are required to execute it. The reported results below were supplied by the author and are not independently verified here.
+
+# 1. Data Loading
+
+```{r setup}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE, fig.width=8, fig.height=4.5)
+options(width=110)
+required_packages <- c("ggplot2", "caret", "class", "e1071")
+missing_packages <- setdiff(required_packages, rownames(installed.packages()))
+if (length(missing_packages)) stop("Install required packages: ", paste(missing_packages, collapse=", "))
+library(ggplot2); library(caret); library(class); library(e1071)
+labeled_file <- "CaseStudy1-data.csv"
+competition_file <- "CaseStudy1CompSet No Attrition.csv"
+stopifnot(file.exists(labeled_file), file.exists(competition_file))
+data_eda <- read.csv(labeled_file, stringsAsFactors=FALSE)
+competition_eda <- read.csv(competition_file, stringsAsFactors=FALSE)
+stopifnot(nrow(data_eda)==870, nrow(competition_eda)==300,
+          all(c("ID","Attrition","MonthlyIncome") %in% names(data_eda)),
+          !anyDuplicated(data_eda$ID), !anyDuplicated(competition_eda$ID))
+cat("Labeled data:", nrow(data_eda), "employees,", ncol(data_eda), "variables\n")
+cat("Competition data:", nrow(competition_eda), "employees\n")
+cat("Missing values:", sum(is.na(data_eda)), "\n")
+attrition_counts <- table(data_eda$Attrition)
+knitr::kable(data.frame(Attrition=names(attrition_counts), Employees=as.integer(attrition_counts),
+ Percent=round(100*as.numeric(attrition_counts)/nrow(data_eda),2)))
+```
+
+# 2. Exploratory Data Analysis
+
+```{r eda-functions}
+cat_vars <- c("BusinessTravel","Department","Education","EducationField",
+ "EnvironmentSatisfaction","Gender","JobInvolvement","JobLevel","JobRole","JobSatisfaction",
+ "MaritalStatus","OverTime","PerformanceRating","RelationshipSatisfaction","StockOptionLevel","WorkLifeBalance")
+num_vars <- c("Age","DailyRate","DistanceFromHome","HourlyRate","MonthlyIncome","MonthlyRate",
+ "NumCompaniesWorked","PercentSalaryHike","TotalWorkingYears","TrainingTimesLastYear",
+ "YearsAtCompany","YearsInCurrentRole","YearsSinceLastPromotion","YearsWithCurrManager")
+stopifnot(all(c(cat_vars,num_vars) %in% names(data_eda)))
+rate_by <- function(variable) {
+ t <- table(Group=as.character(data_eda[[variable]]), Attrition=data_eda$Attrition)
+ n <- rowSums(t); yes <- if ("Yes" %in% colnames(t)) t[,"Yes"] else rep(0,length(n))
+ data.frame(Group=names(n), Employees=as.integer(n), Leavers=as.integer(yes),
+ AttritionRate=100*as.numeric(yes)/as.numeric(n))
+}
+plot_rate <- function(variable) {
+ x <- rate_by(variable)
+ ggplot(x,aes(x=reorder(Group,AttritionRate),y=AttritionRate)) + geom_col(fill="#53749A") + coord_flip() +
+ geom_text(aes(label=sprintf("%.1f%%",AttritionRate)),hjust=-.12,size=3) +
+ scale_y_continuous(limits=c(0,max(x$AttritionRate)*1.25+1)) +
+ labs(title=paste("Attrition Rate by",variable),x=NULL,y="Attrition Rate (%)") + theme_minimal()
+}
+plot_box <- function(variable) {
+ ggplot(data_eda,aes(x=factor(Attrition,levels=c("No","Yes")),y=.data[[variable]],fill=Attrition)) +
+ geom_boxplot(outlier.alpha=.3) + stat_summary(fun=mean,geom="point",shape=18,size=2.4) +
+ scale_fill_manual(values=c("No"="#53749A","Yes"="#B34A4A")) + guides(fill="none") +
+ labs(title=paste(variable,"by Attrition"),subtitle="Diamond indicates group mean",x="Attrition",y=variable) + theme_minimal()
+}
+```
+
+## 2.1 Categorical Variables
+```{r main-categorical}
+main_cat <- c("WorkLifeBalance","OverTime","JobInvolvement","JobSatisfaction","BusinessTravel","Education","MaritalStatus","JobRole","Department")
+for (v in main_cat) print(plot_rate(v))
+```
+## 2.2 Numerical Variables
+```{r main-numerical}
+main_num <- c("TotalWorkingYears","YearsAtCompany","YearsInCurrentRole","YearsWithCurrManager","Age","DistanceFromHome","MonthlyIncome","NumCompaniesWorked")
+for (v in main_num) print(plot_box(v))
+```
+## 2.3 Appendix EDA
+```{r appendix-eda}
+for (v in setdiff(cat_vars,main_cat)) print(plot_rate(v))
+for (v in setdiff(num_vars,main_num)) print(plot_box(v))
+```
+## 2.4 Three Key Attrition Factors
+Overtime, job involvement and job role are associations, not causal effects.
+```{r top-three}
+for (v in c("OverTime","JobInvolvement","JobRole")) print(knitr::kable(rate_by(v),digits=2,caption=paste("Attrition by",v)))
+```
+
+# 3. KNN Classification
+
+```{r knn-functions}
+SEED <- 6306
+K <- 29
+knn_features <- c("Age","YearsInCurrentRole","OverTime","JobRole")
+prepare_data <- function(features,categorical) {
+ df <- data_eda; competition <- competition_eda
+ stopifnot(all(c("ID","Attrition",features) %in% names(df)),all(c("ID",features) %in% names(competition)))
+ df$Attrition <- factor(df$Attrition,levels=c("Yes","No"))
+ for (v in categorical) {
+  lv <- sort(unique(c(as.character(df[[v]]),as.character(competition[[v]]))))
+  df[[v]] <- factor(df[[v]],levels=lv); competition[[v]] <- factor(competition[[v]],levels=lv)
+ }
+ for (v in setdiff(features,categorical)) {
+  df[[v]] <- as.numeric(df[[v]]); competition[[v]] <- as.numeric(competition[[v]])
+ }
+ stopifnot(!anyNA(df[,c("ID","Attrition",features)]),!anyNA(competition[,c("ID",features)]))
+ list(df=df,competition=competition)
+}
+predict_knn <- function(training,testing,seed=SEED) {
+ stopifnot(nrow(training)>=K,nrow(testing)>=1L)
+ dummies <- dummyVars(~ .,data=training[,knn_features,drop=FALSE],fullRank=FALSE)
+ x_train <- as.matrix(predict(dummies,newdata=training[,knn_features,drop=FALSE]))
+ x_test <- as.matrix(predict(dummies,newdata=testing[,knn_features,drop=FALSE]))
+ stopifnot(identical(colnames(x_train),colnames(x_test)),all(is.finite(x_train)),all(is.finite(x_test)))
+ mu <- colMeans(x_train); sigma <- apply(x_train,2,sd)
+ sigma[!is.finite(sigma)|sigma<1e-8] <- 1
+ x_train <- sweep(sweep(x_train,2,mu,"-"),2,sigma,"/")
+ x_test <- sweep(sweep(x_test,2,mu,"-"),2,sigma,"/")
+ set.seed(seed)
+ pred <- class::knn(train=x_train,test=x_test,cl=training$Attrition,k=K,prob=TRUE)
+ vote <- as.numeric(attr(pred,"prob"))
+ p <- ifelse(as.character(pred)=="Yes",vote,1-vote)
+ stopifnot(length(p)==nrow(testing),all(is.finite(p)))
+ p
+}
+evaluate <- function(actual,probability,threshold) {
+ actual <- factor(actual,levels=c("Yes","No"))
+ predicted <- factor(ifelse(probability>=threshold,"Yes","No"),levels=c("Yes","No"))
+ cm <- confusionMatrix(predicted,actual,positive="Yes")
+ sens <- unname(cm$byClass["Sensitivity"]); spec <- unname(cm$byClass["Specificity"])
+ precision <- unname(cm$byClass["Pos Pred Value"])
+ tp <- sum(predicted=="Yes" & actual=="Yes"); fp <- sum(predicted=="Yes" & actual=="No"); fn <- sum(predicted=="No" & actual=="Yes")
+ f1 <- if (2*tp+fp+fn==0) 0 else 2*tp/(2*tp+fp+fn)
+ list(metrics=data.frame(Accuracy=unname(cm$overall["Accuracy"]),Sensitivity=sens,Specificity=spec,
+ Precision=precision,F1=f1,BalancedAccuracy=(sens+spec)/2,CombinedScore=sens+spec),confusion_matrix=cm,predictions=predicted)
+}
+run_model <- function(data,predictor,threshold,model,output_file) {
+ df <- data$df; competition <- data$competition
+ set.seed(SEED)
+ train_index <- createDataPartition(df$Attrition,p=.80,list=FALSE)
+ train <- df[train_index,,drop=FALSE]; test <- df[-train_index,,drop=FALSE]
+ set.seed(SEED)
+ iterations <- 500
+ validation_results <- vector("list",iterations)
+ for (i in seq_len(iterations)) {
+  ix <- sample(seq_len(nrow(train)),size=round(.80*nrow(train)))
+  tr <- train[ix,,drop=FALSE]; va <- train[-ix,,drop=FALSE]
+  validation_results[[i]] <- evaluate(va$Attrition,predictor(tr,va,SEED+i),threshold)$metrics
+ }
+ validation_results <- do.call(rbind,validation_results)
+ cv_metrics <- as.data.frame(lapply(validation_results,mean,na.rm=TRUE))
+ train_result <- evaluate(train$Attrition,predictor(train,train,SEED),threshold)
+ holdout_result <- evaluate(test$Attrition,predictor(train,test,SEED),threshold)
+ plot(seq_len(iterations),validation_results$Accuracy,type="l",xlab="Iteration",ylab="Accuracy",main=paste(model,"Repeated Validation Accuracy"))
+ abline(h=mean(validation_results$Accuracy,na.rm=TRUE),col="red",lty=2)
+ performance <- rbind(data.frame(Dataset="Training (in-sample)",train_result$metrics),data.frame(Dataset="Repeated Random Split",cv_metrics),data.frame(Dataset="Holdout Test",holdout_result$metrics))
+ print(performance,row.names=FALSE,digits=4)
+ print(train_result$confusion_matrix); print(holdout_result$confusion_matrix)
+ print(data.frame(Dataset=performance$Dataset,Sensitivity_Pass=performance$Sensitivity>.60,Specificity_Pass=performance$Specificity>.60))
+ submission <- data.frame(ID=competition$ID,Attrition=ifelse(predictor(df,competition,SEED)>=threshold,"Yes","No"))
+ submission <- submission[order(submission$ID),,drop=FALSE]; rownames(submission)<-NULL
+ stopifnot(nrow(submission)==300L,!anyNA(submission),!anyDuplicated(submission$ID))
+ write.csv(submission,output_file,row.names=FALSE)
+ list(train_metrics=train_result$metrics,cv_metrics=cv_metrics,holdout=holdout_result,test=test,submission=submission,validation=validation_results)
+}
+```
+
+```{r knn-model}
+knn_data <- prepare_data(knn_features,c("OverTime","JobRole"))
+knn <- run_model(knn_data,predict_knn,.20,"KNN","Case1PredictionsCho_KNN_Comparison.csv")
+```
+
+# 4. Naive Bayes Classification
+
+```{r nb-model}
+nb_features <- c("Age","DistanceFromHome","YearsAtCompany","JobInvolvement","WorkLifeBalance","BusinessTravel","OverTime","JobRole")
+LAPLACE <- 1
+predict_nb <- function(training,testing,seed=SEED) {
+ model <- e1071::naiveBayes(x=training[,nb_features,drop=FALSE],y=training$Attrition,laplace=LAPLACE)
+ p <- as.numeric(predict(model,newdata=testing[,nb_features,drop=FALSE],type="raw")[,"Yes"])
+ stopifnot(length(p)==nrow(testing),all(is.finite(p)))
+ p
+}
+nb_data <- prepare_data(nb_features,c("BusinessTravel","OverTime","JobRole"))
+nb <- run_model(nb_data,predict_nb,.21,"Naive Bayes","Case1PredictionsCho Attrition.csv")
+```
+
+# 5. Model Comparison
+```{r performance-summary}
+make_row <- function(model,split,m) data.frame(Model=model,Evaluation=split,Accuracy=100*m$Accuracy,
+ Sensitivity=100*m$Sensitivity,Specificity=100*m$Specificity,Precision=100*m$Precision,F1=100*m$F1,
+ SensPlusSpec=100*m$CombinedScore,Meets60Pct=ifelse(m$Sensitivity>.6 & m$Specificity>.6,"PASS","FAIL"))
+performance_table <- do.call(rbind,lapply(c("KNN","Naive Bayes"),function(name){
+ m <- if(name=="KNN") knn else nb
+ rbind(make_row(name,"Training (in-sample)",m$train_metrics),make_row(name,"Repeated splits (mean)",m$cv_metrics),make_row(name,"Holdout",m$holdout$metrics))
+}))
+knitr::kable(performance_table,digits=2)
+print(knn$holdout$confusion_matrix$table); print(nb$holdout$confusion_matrix$table)
+```
+
+# 6. Financial Analysis
+Every employee predicted to leave is offered $200. Correctly flagged leavers are assumed to stay. Replacement costs are hypothetical.
+```{r economics}
+financial_rows <- function(model_name,predicted,actual,monthly_income,rate) {
+ truth <- as.character(actual); pred <- as.character(predicted); salary <- 12*monthly_income
+ flagged <- sum(pred=="Yes"); fn <- pred=="No" & truth=="Yes"
+ base <- sum(salary[truth=="Yes"])*rate; cost <- 200*flagged+rate*sum(salary[fn])
+ data.frame(Model=model_name,ReplacementRate=paste0(rate*100,"%"),TP=sum(pred=="Yes" & truth=="Yes"),FP=sum(pred=="Yes" & truth=="No"),FN=sum(fn),Flagged=flagged,IncentiveCost=200*flagged,FNSalary=sum(salary[fn]),NoInterventionBaseline=base,TotalEstimatedCost=cost,PotentialSavings=base-cost)
+}
+stopifnot(identical(knn$test$ID,nb$test$ID),identical(as.character(knn$test$Attrition),as.character(nb$test$Attrition)))
+scenarios <- do.call(rbind,lapply(c(.5,1,2,4),function(r) rbind(
+ financial_rows("KNN",knn$holdout$predictions,knn$test$Attrition,knn$test$MonthlyIncome,r),
+ financial_rows("Naive Bayes",nb$holdout$predictions,nb$test$Attrition,nb$test$MonthlyIncome,r))))
+knitr::kable(scenarios,format.args=list(big.mark=","))
+k <- scenarios[scenarios$Model=="KNN",]; n <- scenarios[scenarios$Model=="Naive Bayes",]
+knitr::kable(data.frame(ReplacementCostAssumption=k$ReplacementRate,KNN_Total_Cost=k$TotalEstimatedCost,NaiveBayes_Total_Cost=n$TotalEstimatedCost,KNN_Cost_Advantage=n$TotalEstimatedCost-k$TotalEstimatedCost))
+```
+
+# 7. Competition Predictions
+```{r verify-submission}
+final_predictions <- read.csv("Case1PredictionsCho Attrition.csv",stringsAsFactors=FALSE)
+stopifnot(nrow(final_predictions)==300L,identical(names(final_predictions),c("ID","Attrition")),identical(order(final_predictions$ID),seq_len(nrow(final_predictions))),all(final_predictions$Attrition %in% c("Yes","No")),!anyNA(final_predictions),!anyDuplicated(final_predictions$ID))
+knitr::kable(as.data.frame(table(final_predictions$Attrition)))
+```
+
+# 8. Results and Presentation
+Author-reported results: overall attrition 16.1% (140/870), overtime 31.7% vs 9.7%, lowest/highest job involvement 46.8% vs 8.6%, sales representatives 45.3%. On 174 holdout records, both models identify 20 of 28 leavers. KNN accuracy 77.59%, sensitivity 71.43%, specificity 78.77%; Naive Bayes accuracy 82.76%, sensitivity 71.43%, specificity 84.93%. Naive Bayes was selected for competition predictions. Presentation: DS6306_Project_Final.pptx (not supplied); video URL and repository URL pending.
